@@ -15,7 +15,7 @@ class TestPrefillControlsConfig(unittest.TestCase):
         self.assertEqual(cfg.shared_chunk_size, 2048)
         self.assertEqual(cfg.prefill_cooldown, 0)
 
-        req = ModelLoadRequest(name="m", shared_chunk_size=1024, prefill_cooldown=2)
+        req = ModelLoadRequest(model_name="m", shared_chunk_size=1024, prefill_cooldown=2)
         self.assertEqual(req.shared_chunk_size, 1024)
         self.assertEqual(req.prefill_cooldown, 2)
 
