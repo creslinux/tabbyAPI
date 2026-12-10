@@ -156,95 +156,139 @@ def _engine_worker_main(cmd_rx, res_tx, model_dir_str: str, load_kwargs: dict, m
         }
         res_tx.send(("ready", meta))
 
+        import queue as _queue
+        import threading as _threading
+
         req_to_job: Dict[str, Job] = {}
         job_to_req: Dict[Job, str] = {}
         req_phases: Dict[str, JobPhases] = {}
 
-        def _handle_cmd(cmd):
+        # Background SendWorker: offloads result pickling + Pipe write off the GPU loop thread
+        # so the next gen.iterate() launches immediately without waiting on IPC serialization.
+        send_q: "_queue.SimpleQueue" = _queue.SimpleQueue()
+
+        def _send_worker():
+            while True:
+                item = send_q.get()
+                if item is None:
+                    break
+                try:
+                    res_tx.send(item)
+                except Exception:
+                    break
+
+        send_thread = _threading.Thread(target=_send_worker, name="EngineCore-Send", daemon=True)
+        send_thread.start()
+
+        # Background CmdWorker: receives IPC commands and builds Sampler / LLGuidanceFilter / Job
+        # off the GPU loop thread (preserving strict FIFO order across enqueue/cancel/set_phase).
+        cmd_q: "_queue.SimpleQueue" = _queue.SimpleQueue()
+
+        def _cmd_worker():
+            while True:
+                try:
+                    cmd = cmd_rx.recv()
+                except EOFError:
+                    cmd_q.put(("shutdown",))
+                    break
+                op = cmd[0]
+                if op == "shutdown":
+                    cmd_q.put(("shutdown",))
+                    break
+                if op == "enqueue":
+                    req_id, spec = cmd[1], cmd[2]
+                    try:
+                        params = spec["params"]
+                        ids_list = spec["input_ids"]
+                        input_ids = torch.tensor([ids_list], dtype=torch.long)
+
+                        sb = ExllamaV3SamplerBuilder.from_params(params, tok, container.max_seq_len)
+                        sampler = sb.build(params.temperature == 0)
+                        reasoning_phase = spec.get("reasoning_phase")
+                        r_params = params.reasoning_params() if reasoning_phase is not None else None
+                        r_sampler = sampler
+                        if r_params is not None:
+                            r_sampler = ExllamaV3SamplerBuilder.from_params(
+                                r_params, tok, container.max_seq_len
+                            ).build(r_params.temperature == 0)
+
+                        gh = ExLlamaV3Grammar()
+                        trigger_id = spec.get("trigger_token_id")
+                        if params.json_schema:
+                            gh.add_json_schema_filter(
+                                params.json_schema,
+                                tok,
+                                trigger_token_id=trigger_id,
+                                allow_leading_whitespace=bool(spec.get("allow_leading_whitespace", False)),
+                            )
+                        if params.regex_pattern:
+                            gh.add_regex_filter(params.regex_pattern, tok, trigger_token_id=trigger_id)
+                        if params.grammar_string:
+                            gh.add_grammar_filter(params.grammar_string, tok, trigger_token_id=trigger_id)
+
+                        content_banned = list(params.banned_strings or [])
+                        r_banned = list(r_params.banned_strings or []) if r_params is not None else content_banned
+
+                        phases = None
+                        if reasoning_phase is not None:
+                            phases = JobPhases(
+                                job=None,
+                                content_sampler=sampler,
+                                reasoning_sampler=r_sampler,
+                                content_banned=content_banned,
+                                reasoning_banned=r_banned,
+                                content_filters=list(gh.filters),
+                                reasoning=reasoning_phase,
+                                engine_trigger=trigger_id is not None,
+                                gated=False,
+                            )
+                            if not phases.differ():
+                                phases = None
+
+                        in_reasoning = phases is not None and phases.reasoning
+                        job = Job(
+                            input_ids=input_ids,
+                            max_new_tokens=spec["max_new_tokens"],
+                            min_new_tokens=spec["min_new_tokens"],
+                            sampler=r_sampler if in_reasoning else sampler,
+                            token_healing=spec["token_healing"],
+                            decode_special_tokens=True,
+                            stop_conditions=spec["stop_conditions"],
+                            banned_strings=r_banned if in_reasoning else content_banned,
+                            return_top_tokens=params.top_logprobs,
+                            return_probs=bool(params.logprobs) or bool(params.top_logprobs),
+                            max_rq_tokens=spec["max_rq_tokens"],
+                            stop_on_loop=bool(params.loop_detect),
+                            cache_salt=getattr(params, "cache_salt", None),
+                            filters=[] if (in_reasoning and not phases.engine_trigger) else gh.filters,
+                        )
+                        cmd_q.put(("enqueue_ready", req_id, job, phases))
+                    except Exception as exc:
+                        send_q.put(("batch", [{
+                            "req_id": req_id,
+                            "stage": "error",
+                            "eos": True,
+                            "error_type": type(exc).__name__,
+                            "error_msg": str(exc),
+                        }]))
+                else:
+                    cmd_q.put(cmd)
+
+        cmd_thread = _threading.Thread(target=_cmd_worker, name="EngineCore-Cmd", daemon=True)
+        cmd_thread.start()
+
+        def _apply_cmd(cmd):
             op = cmd[0]
             if op == "shutdown":
                 return False
-            if op == "enqueue":
-                req_id, spec = cmd[1], cmd[2]
-                try:
-                    params = spec["params"]
-                    ids_list = spec["input_ids"]
-                    input_ids = torch.tensor([ids_list], dtype=torch.long)
-
-                    sb = ExllamaV3SamplerBuilder.from_params(params, tok, container.max_seq_len)
-                    sampler = sb.build(params.temperature == 0)
-                    reasoning_phase = spec.get("reasoning_phase")
-                    r_params = params.reasoning_params() if reasoning_phase is not None else None
-                    r_sampler = sampler
-                    if r_params is not None:
-                        r_sampler = ExllamaV3SamplerBuilder.from_params(
-                            r_params, tok, container.max_seq_len
-                        ).build(r_params.temperature == 0)
-
-                    gh = ExLlamaV3Grammar()
-                    trigger_id = spec.get("trigger_token_id")
-                    if params.json_schema:
-                        gh.add_json_schema_filter(
-                            params.json_schema,
-                            tok,
-                            trigger_token_id=trigger_id,
-                            allow_leading_whitespace=bool(spec.get("allow_leading_whitespace", False)),
-                        )
-                    if params.regex_pattern:
-                        gh.add_regex_filter(params.regex_pattern, tok, trigger_token_id=trigger_id)
-                    if params.grammar_string:
-                        gh.add_grammar_filter(params.grammar_string, tok, trigger_token_id=trigger_id)
-
-                    content_banned = list(params.banned_strings or [])
-                    r_banned = list(r_params.banned_strings or []) if r_params is not None else content_banned
-
-                    phases = None
-                    if reasoning_phase is not None:
-                        phases = JobPhases(
-                            job=None,
-                            content_sampler=sampler,
-                            reasoning_sampler=r_sampler,
-                            content_banned=content_banned,
-                            reasoning_banned=r_banned,
-                            content_filters=list(gh.filters),
-                            reasoning=reasoning_phase,
-                            engine_trigger=trigger_id is not None,
-                            gated=False,
-                        )
-                        if not phases.differ():
-                            phases = None
-
-                    in_reasoning = phases is not None and phases.reasoning
-                    job = Job(
-                        input_ids=input_ids,
-                        max_new_tokens=spec["max_new_tokens"],
-                        min_new_tokens=spec["min_new_tokens"],
-                        sampler=r_sampler if in_reasoning else sampler,
-                        token_healing=spec["token_healing"],
-                        decode_special_tokens=True,
-                        stop_conditions=spec["stop_conditions"],
-                        banned_strings=r_banned if in_reasoning else content_banned,
-                        return_top_tokens=params.top_logprobs,
-                        return_probs=bool(params.logprobs) or bool(params.top_logprobs),
-                        max_rq_tokens=spec["max_rq_tokens"],
-                        stop_on_loop=bool(params.loop_detect),
-                        cache_salt=getattr(params, "cache_salt", None),
-                        filters=[] if (in_reasoning and not phases.engine_trigger) else gh.filters,
-                    )
-                    gen.enqueue(job)
-                    req_to_job[req_id] = job
-                    job_to_req[job] = req_id
-                    if phases is not None:
-                        phases.job = job
-                        req_phases[req_id] = phases
-                except Exception as exc:
-                    res_tx.send(("batch", [{
-                        "req_id": req_id,
-                        "stage": "error",
-                        "eos": True,
-                        "error_type": type(exc).__name__,
-                        "error_msg": str(exc),
-                    }]))
+            if op == "enqueue_ready":
+                req_id, job, phases = cmd[1], cmd[2], cmd[3]
+                gen.enqueue(job)
+                req_to_job[req_id] = job
+                job_to_req[job] = req_id
+                if phases is not None:
+                    phases.job = job
+                    req_phases[req_id] = phases
             elif op == "cancel":
                 req_id = cmd[1]
                 job = req_to_job.pop(req_id, None)
@@ -273,21 +317,24 @@ def _engine_worker_main(cmd_rx, res_tx, model_dir_str: str, load_kwargs: dict, m
 
         running = True
         while running:
-            while cmd_rx.poll(0):
-                running = _handle_cmd(cmd_rx.recv())
+            while True:
+                try:
+                    cmd = cmd_q.get_nowait()
+                except _queue.Empty:
+                    break
+                running = _apply_cmd(cmd)
                 if not running:
                     break
             if not running:
                 break
             if gen.num_remaining_jobs() == 0:
-                if gen.has_idle_work():
-                    if cmd_rx.poll(0.25):
-                        running = _handle_cmd(cmd_rx.recv())
-                    else:
+                timeout = 0.25 if gen.has_idle_work() else 0.5
+                try:
+                    cmd = cmd_q.get(timeout=timeout)
+                    running = _apply_cmd(cmd)
+                except _queue.Empty:
+                    if gen.has_idle_work():
                         gen.idle_work()
-                else:
-                    if cmd_rx.poll(0.5):
-                        running = _handle_cmd(cmd_rx.recv())
                 continue
 
             results = gen.iterate()
@@ -305,7 +352,10 @@ def _engine_worker_main(cmd_rx, res_tx, model_dir_str: str, load_kwargs: dict, m
                         job_to_req.pop(job, None)
                         req_phases.pop(req_id, None)
                 if batch:
-                    res_tx.send(("batch", batch))
+                    send_q.put(("batch", batch))
+
+        send_q.put(None)
+        send_thread.join(timeout=2.0)
 
         gen.close()
     except Exception as exc:
