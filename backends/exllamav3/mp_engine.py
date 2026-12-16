@@ -18,6 +18,8 @@ import time
 import traceback
 from typing import Any, AsyncIterator, Dict, List, Optional
 
+import common.errors
+from common.health import HealthManager
 from common.logger import xlogger
 from common.sampling import BaseSamplerRequest
 from endpoints.core.types.model import ModelCard
@@ -365,6 +367,20 @@ def _engine_worker_main(cmd_rx, res_tx, model_dir_str: str, load_kwargs: dict, m
             pass
 
 
+def _engine_error(item: dict) -> Exception:
+    """
+    Rebuild an error reported by the engine process. Request errors (the ValueErrors in
+    common.errors, such as GrammarParseError) keep their type, because the endpoints answer
+    them with a 400. Anything else is a RuntimeError naming the original type.
+    """
+    name = item.get("error_type")
+    message = item.get("error_msg")
+    cls = getattr(common.errors, name or "", None)
+    if isinstance(cls, type) and issubclass(cls, ValueError):
+        return cls(message)
+    return RuntimeError(f"{name}: {message}")
+
+
 class MPExllamaV3Container:
     """
     Parent-process (APIServer) proxy for ExllamaV3Container.
@@ -498,13 +514,48 @@ class MPExllamaV3Container:
                         if q is not None:
                             q.put_nowait(item)
                 elif kind == "fatal":
-                    print(f"[MP-Engine FATAL] {msg[1]}", flush=True)
-                    err = RuntimeError(f"EngineCore fatal error: {msg[1]}")
-                    for q in list(self._queues.values()):
-                        q.put_nowait({"stage": "error", "eos": True, "error_type": "RuntimeError", "error_msg": str(err)})
-        except EOFError:
-            for q in list(self._queues.values()):
-                q.put_nowait({"stage": "error", "eos": True, "error_type": "EOFError", "error_msg": "EngineCore exited"})
+                    self._engine_died(f"EngineCore failed: {msg[1]}")
+        except Exception as exc:
+            # EOFError when the process is gone, OSError when it died partway through a
+            # message. Anything else means the stream can't be decoded any more.
+            self._engine_died(f"EngineCore exited unexpectedly ({type(exc).__name__})")
+
+    def _engine_died(self, reason: str):
+        """
+        Stop using an engine process that is gone. Fails every request in flight, refuses new
+        ones, and reports the service as unhealthy so that a supervisor polling /health can
+        restart it. The process is not respawned here.
+        """
+        if self._cmd_tx is None:
+            return
+
+        self.loaded = False
+        # A closed pipe always polls as readable, so the reader would spin the event loop
+        self._loop.remove_reader(self._res_rx.fileno())
+        self._cmd_tx.close()
+        self._cmd_tx = None
+        self._res_rx.close()
+        self._res_rx = None
+
+        xlogger.error(f"[MP-Engine] {reason}")
+        # A fatal error carries its traceback, which belongs in the log only
+        reason = reason.splitlines()[0]
+        for q in self._queues.values():
+            q.put_nowait(
+                {"stage": "error", "eos": True, "error_type": "RuntimeError", "error_msg": reason}
+            )
+        self._health_task = self._loop.create_task(HealthManager.add_unhealthy_event(reason))
+
+    def _send(self, cmd: tuple) -> bool:
+        """Send a command to the engine process. False if it isn't running."""
+        if self._cmd_tx is None:
+            return False
+        try:
+            self._cmd_tx.send(cmd)
+            return True
+        except OSError as exc:
+            self._engine_died(f"EngineCore exited unexpectedly ({type(exc).__name__})")
+            return False
 
     def model_info(self) -> ModelCard:
         return ModelCard(**self._model_card_dict)
@@ -547,16 +598,10 @@ class MPExllamaV3Container:
         validate_context_requirements(context_len, self.max_seq_len, self.cache_max_num_tokens, self.max_draft_tokens)
 
     def set_generation_phase(self, request_id: str, reasoning: bool) -> bool:
-        if self._cmd_tx is not None and request_id in self._queues:
-            self._cmd_tx.send(("set_phase", request_id, reasoning))
-            return True
-        return False
+        return request_id in self._queues and self._send(("set_phase", request_id, reasoning))
 
     def constrain_generation_output(self, request_id: str, text: str) -> bool:
-        if self._cmd_tx is not None and request_id in self._queues:
-            self._cmd_tx.send(("constrain", request_id, text))
-            return True
-        return False
+        return request_id in self._queues and self._send(("constrain", request_id, text))
 
     async def unload(self, loras_only: bool = False, **kwargs):
         if loras_only:
@@ -633,11 +678,7 @@ class MPExllamaV3Container:
             nonlocal cancelled
             if not cancelled:
                 cancelled = True
-                if self._cmd_tx is not None:
-                    try:
-                        self._cmd_tx.send(("cancel", request_id))
-                    except Exception:
-                        pass
+                self._send(("cancel", request_id))
 
         if disconnect_handler is not None:
             await disconnect_handler.add_cleanup_task(id(q), _cancel, ())
@@ -654,18 +695,18 @@ class MPExllamaV3Container:
             "trigger_token_id": trigger_token_id,
             "allow_leading_whitespace": bool(reasoning_phase),
         }
-        self._cmd_tx.send(("enqueue", request_id, spec))
-
         generated_tokens = 0
         full_response = ""
         try:
+            if not self._send(("enqueue", request_id, spec)):
+                raise RuntimeError("EngineCore is not running")
             while True:
                 item = await q.get()
                 if disconnect_handler is not None:
                     await disconnect_handler.poll()
                 stage = item.get("stage")
                 if stage == "error":
-                    raise RuntimeError(f"{item.get(error_type)}: {item.get(error_msg)}")
+                    raise _engine_error(item)
                 if stage != "streaming":
                     continue
 
@@ -683,7 +724,7 @@ class MPExllamaV3Container:
                     while not q.empty():
                         nxt = q.get_nowait()
                         if nxt.get("stage") == "error":
-                            raise RuntimeError(f"{nxt.get(error_type)}: {nxt.get(error_msg)}")
+                            raise _engine_error(nxt)
                         if nxt.get("stage") != "streaming":
                             continue
                         if nxt.get("text"):
